@@ -23,7 +23,7 @@ Copyright (c) 2024 Eduardo Ramos
  *
  * Manages the lifecycle of a Diameter peer connection:
  * - CER/CEA capability exchange (connection establishment)
- * - DWR/DWA device watchdog (keepalive)
+ * - DWR/DWA device watchdog (keepalive and failure detection, RFC 3539)
  * - DPR/DPA disconnect peer (graceful shutdown)
  * - Hop-by-hop and end-to-end identifier generation
  * - Application message dispatch via callback
@@ -56,7 +56,7 @@ namespace diametercomm {
  *
  * Manages the lifecycle of a Diameter peer connection including:
  * - CER/CEA capability exchange (connection establishment)
- * - DWR/DWA device watchdog (keepalive)
+ * - DWR/DWA device watchdog (keepalive and failure detection, RFC 3539)
  * - DPR/DPA disconnect peer (graceful shutdown)
  * - Hop-by-hop / end-to-end ID generation
  *
@@ -123,6 +123,14 @@ class Peer : public std::enable_shared_from_this<Peer> {
         // a comma separated list for a multihomed client (and the client host a
         // list of peer addresses, see PeerConnection::asyncConnect).
         SctpOptions sctp;
+        // Watchdog failure detection (RFC 3539, client side, where the DWRs are
+        // sent): the connection is closed when this many consecutive DWRs got no
+        // answer, i.e. no message at all was received from the peer between them
+        // (any message counts as an answer). With the interval Tw, a peer that
+        // goes mute is given up after about (N + 1) x Tw. Closing it lets the
+        // client reconnect, instead of waiting for the transport (SCTP may keep
+        // a dead association for minutes). 0 = never close (keepalive only).
+        uint32_t watchdogMaxUnanswered{2};
     };
 
     /**
@@ -196,7 +204,10 @@ class Peer : public std::enable_shared_from_this<Peer> {
     // --- Base protocol fault injection (tests) ---
     // Muted watchdog: the DWRs received are not answered and none is sent (a silent
     // peer for the remote watchdog), until unmuted. Any thread.
-    void setWatchdogMuted(bool muted) { watchdogMuted_ = muted; }
+    void setWatchdogMuted(bool muted) {
+        watchdogMuted_ = muted;
+        if (!muted) watchdogUnanswered_ = 0;  // failure detection starts over
+    }
     bool watchdogMuted() const { return watchdogMuted_.load(); }
     // Hop-by-Hop: per-connection sequence (this Peer), randomly seeded.
     uint32_t nextHopByHop() { return hopByHop_.fetch_add(1); }
@@ -261,6 +272,8 @@ class Peer : public std::enable_shared_from_this<Peer> {
 
     boost::asio::steady_timer watchdogTimer_;
     std::atomic<bool> watchdogMuted_{false};
+    // Consecutive DWRs sent with no message received since (reset by any message).
+    std::atomic<uint32_t> watchdogUnanswered_{0};
 
     std::string remoteOriginHost_;
     std::string remoteOriginRealm_;

@@ -145,18 +145,50 @@ int connectAll(int fd, const std::vector<boost::asio::ip::address>& peers, uint1
     return 0;
 }
 
+std::string validateOptions(const SctpOptions& options) {
+    const uint32_t mn = options.rtoMinMs, mx = options.rtoMaxMs, in = options.rtoInitialMs;
+    if (mn && mx && mn > mx)
+        return "SCTP rto min (" + std::to_string(mn) + " ms) greater than rto max (" + std::to_string(mx) + " ms)";
+    if (in && mn && in < mn)
+        return "SCTP rto initial (" + std::to_string(in) + " ms) lower than rto min (" + std::to_string(mn) + " ms)";
+    if (in && mx && in > mx)
+        return "SCTP rto initial (" + std::to_string(in) + " ms) greater than rto max (" + std::to_string(mx) + " ms)";
+    return "";
+}
+
 std::string applyOptions(int fd, const SctpOptions& options) {
-    if (options.heartbeatIntervalMs == 0 && options.pathMaxRetrans == 0) return "";
-    sctp_paddrparams params;
-    std::memset(&params, 0, sizeof(params));
-    params.spp_assoc_id = 0;  // endpoint defaults: the association(s) to come
-    if (options.heartbeatIntervalMs > 0) {
-        params.spp_hbinterval = options.heartbeatIntervalMs;
-        params.spp_flags |= SPP_HB_ENABLE;
+    const std::string invalid = validateOptions(options);
+    if (!invalid.empty()) return invalid;
+
+    // spp_assoc_id / srto_assoc_id / sasoc_assoc_id 0: endpoint defaults, i.e.
+    // the association(s) to come. A field left at 0 keeps the kernel value.
+    if (options.heartbeatIntervalMs > 0 || options.pathMaxRetrans > 0) {
+        sctp_paddrparams params;
+        std::memset(&params, 0, sizeof(params));
+        if (options.heartbeatIntervalMs > 0) {
+            params.spp_hbinterval = options.heartbeatIntervalMs;
+            params.spp_flags |= SPP_HB_ENABLE;
+        }
+        if (options.pathMaxRetrans > 0) params.spp_pathmaxrxt = options.pathMaxRetrans;
+        if (::setsockopt(fd, SOL_SCTP, SCTP_PEER_ADDR_PARAMS, &params, sizeof(params)) < 0)
+            return std::string("SCTP_PEER_ADDR_PARAMS: ") + std::strerror(errno);
     }
-    if (options.pathMaxRetrans > 0) params.spp_pathmaxrxt = options.pathMaxRetrans;
-    if (::setsockopt(fd, SOL_SCTP, SCTP_PEER_ADDR_PARAMS, &params, sizeof(params)) < 0)
-        return std::string("SCTP_PEER_ADDR_PARAMS: ") + std::strerror(errno);
+    if (options.rtoInitialMs > 0 || options.rtoMinMs > 0 || options.rtoMaxMs > 0) {
+        sctp_rtoinfo rto;
+        std::memset(&rto, 0, sizeof(rto));
+        rto.srto_initial = options.rtoInitialMs;
+        rto.srto_min = options.rtoMinMs;
+        rto.srto_max = options.rtoMaxMs;
+        if (::setsockopt(fd, SOL_SCTP, SCTP_RTOINFO, &rto, sizeof(rto)) < 0)
+            return std::string("SCTP_RTOINFO: ") + std::strerror(errno);
+    }
+    if (options.assocMaxRetrans > 0) {
+        sctp_assocparams assoc;
+        std::memset(&assoc, 0, sizeof(assoc));
+        assoc.sasoc_asocmaxrxt = options.assocMaxRetrans;
+        if (::setsockopt(fd, SOL_SCTP, SCTP_ASSOCINFO, &assoc, sizeof(assoc)) < 0)
+            return std::string("SCTP_ASSOCINFO: ") + std::strerror(errno);
+    }
     return "";
 }
 

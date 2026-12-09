@@ -325,6 +325,9 @@ void Peer::close() {
 void Peer::onMessage(Buffer&& msg) {
     if (msg.size() < 20) return;  // invalid
 
+    // Any message from the peer answers the watchdog (RFC 3539).
+    watchdogUnanswered_ = 0;
+
     uint32_t cmdCode = extractCommandCode(msg);
     bool request = isRequest(msg);
 
@@ -577,11 +580,27 @@ void Peer::startWatchdog() {
         if (self->state_ != State::Open) return;
 
         if (!self->watchdogMuted_) {
+            // Failure detection: the DWRs sent so far got nothing back from the
+            // peer (no message at all since). Give the connection up: Closed
+            // makes the client reconnect.
+            const uint32_t maxUnanswered = self->config_.watchdogMaxUnanswered;
+            if (maxUnanswered > 0 && self->watchdogUnanswered_ >= maxUnanswered) {
+                LOGWARNING(ert::tracing::Logger::warning(
+                    ert::tracing::Logger::asString(
+                        "Watchdog: %u DWR to %s unanswered (nothing received for %u s), "
+                        "closing the connection",
+                        self->watchdogUnanswered_.load(), self->remoteOriginHost_.c_str(),
+                        self->watchdogUnanswered_.load() * self->config_.watchdogIntervalSec),
+                    ERT_FILE_LOCATION));
+                self->close();
+                return;
+            }
             LOGINFORMATIONAL(ert::tracing::Logger::informational(
                 ert::tracing::Logger::asString("Sending DWR to %s", self->remoteOriginHost_.c_str()),
                 ERT_FILE_LOCATION));
             auto dwr = self->buildDWR();
             self->connection_->asyncWrite(std::move(dwr));
+            ++self->watchdogUnanswered_;
         }
         self->startWatchdog();  // reschedule (a muted watchdog resumes on unmute)
     };

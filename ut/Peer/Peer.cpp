@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <ert/diametercomm/Peer.hpp>
+#include <functional>
 #include <thread>
 
 using namespace ert::diametercomm;
@@ -559,6 +560,147 @@ TEST_F(Peer_test, WatchdogMuted) {
     EXPECT_TRUE(dwa);
     EXPECT_TRUE(dwr);
     clientPeer->close();
+}
+
+// ============================================================================
+// Watchdog failure detection (RFC 3539): a peer that stops answering is given
+// up after watchdogMaxUnanswered unanswered DWRs; any message is an answer.
+// ============================================================================
+namespace {
+// Opens a client peer against a raw socket that answers the CER (2001).
+std::shared_ptr<Peer> openAgainstRaw(boost::asio::io_context& io, boost::asio::ip::tcp::acceptor& acceptor,
+                                     boost::asio::ip::tcp::socket& raw, const Peer::Config& config, uint16_t port,
+                                     const std::function<void(std::chrono::milliseconds)>& runFor) {
+    acceptor.async_accept(raw, [](const boost::system::error_code&) {});
+    auto clientPeer = std::make_shared<Peer>(io, config);
+    clientPeer->connect("127.0.0.1", port);
+    runFor(std::chrono::milliseconds(300));
+    if (!raw.is_open()) return clientPeer;
+    const auto cer = readMessage(raw);
+    boost::asio::write(raw, boost::asio::buffer(baseMessage(257, false, hbhOf(cer), e2eOf(cer), 2001)));
+    runFor(std::chrono::milliseconds(200));
+    return clientPeer;
+}
+
+// Reads every pending message; counts the DWRs and answers them when asked.
+int drainDwr(boost::asio::ip::tcp::socket& raw, bool answer) {
+    int dwrs = 0;
+    while (raw.available() > 0) {
+        const auto m = readMessage(raw);
+        if (commandOf(m) == 280 && (m[4] & 0x80)) {
+            ++dwrs;
+            if (answer) boost::asio::write(raw, boost::asio::buffer(baseMessage(280, false, hbhOf(m), e2eOf(m), 2001)));
+        }
+    }
+    return dwrs;
+}
+}  // namespace
+
+TEST_F(Peer_test, WatchdogClosesUnansweringPeer) {
+    auto config = clientConfig();
+    config.watchdogIntervalSec = 1;
+    config.watchdogMaxUnanswered = 2;
+    boost::asio::ip::tcp::socket raw(io_);
+    std::atomic<int> closed{0};
+    auto run = [this](std::chrono::milliseconds t) { runFor(t); };
+    auto clientPeer = openAgainstRaw(io_, *acceptor_, raw, config, port_, run);
+    ASSERT_EQ(clientPeer->state(), Peer::State::Open);
+    clientPeer->setStateCallback([&](std::shared_ptr<Peer>, Peer::State s) {
+        if (s == Peer::State::Closed) closed++;
+    });
+
+    // two DWRs (t=1 s, t=2 s) go unanswered: still open in between
+    runFor(std::chrono::milliseconds(2300));
+    EXPECT_EQ(drainDwr(raw, false), 2);
+    EXPECT_EQ(clientPeer->state(), Peer::State::Open);
+    // third expiry (t=3 s): given up, no third DWR
+    runFor(std::chrono::milliseconds(1000));
+    EXPECT_EQ(clientPeer->state(), Peer::State::Closed);
+    EXPECT_EQ(closed.load(), 1);
+    EXPECT_EQ(drainDwr(raw, false), 0);
+}
+
+TEST_F(Peer_test, WatchdogAnsweredKeepsPeer) {
+    auto config = clientConfig();
+    config.watchdogIntervalSec = 1;
+    config.watchdogMaxUnanswered = 1;  // strictest: one unanswered DWR closes
+    boost::asio::ip::tcp::socket raw(io_);
+    auto run = [this](std::chrono::milliseconds t) { runFor(t); };
+    auto clientPeer = openAgainstRaw(io_, *acceptor_, raw, config, port_, run);
+    ASSERT_EQ(clientPeer->state(), Peer::State::Open);
+
+    int dwrs = 0;
+    for (int i = 0; i < 8; ++i) {  // 4 s, every DWR answered with its DWA
+        runFor(std::chrono::milliseconds(500));
+        dwrs += drainDwr(raw, true);
+    }
+    EXPECT_GE(dwrs, 3);
+    EXPECT_EQ(clientPeer->state(), Peer::State::Open);
+    clientPeer->close();
+}
+
+TEST_F(Peer_test, WatchdogAnyMessageIsAnAnswer) {
+    auto config = clientConfig();
+    config.watchdogIntervalSec = 1;
+    config.watchdogMaxUnanswered = 1;
+    boost::asio::ip::tcp::socket raw(io_);
+    auto run = [this](std::chrono::milliseconds t) { runFor(t); };
+    auto clientPeer = openAgainstRaw(io_, *acceptor_, raw, config, port_, run);
+    ASSERT_EQ(clientPeer->state(), Peer::State::Open);
+
+    // the DWRs are never answered, but the peer keeps sending other messages
+    // (here application requests): it is alive
+    for (int i = 0; i < 8; ++i) {
+        runFor(std::chrono::milliseconds(500));
+        drainDwr(raw, false);
+        boost::asio::write(raw, boost::asio::buffer(buildAppRequest(100 + i, 100 + i)));
+    }
+    EXPECT_EQ(clientPeer->state(), Peer::State::Open);
+    clientPeer->close();
+}
+
+TEST_F(Peer_test, WatchdogDetectionDisabledOrMuted) {
+    for (const bool muted : {false, true}) {
+        SCOPED_TRACE(muted ? "muted" : "maxUnanswered 0");
+        auto config = clientConfig();
+        config.watchdogIntervalSec = 1;
+        config.watchdogMaxUnanswered = muted ? 2 : 0;  // 0: keepalive only, never closes
+        boost::asio::ip::tcp::socket raw(io_);
+        auto run = [this](std::chrono::milliseconds t) { runFor(t); };
+        auto clientPeer = openAgainstRaw(io_, *acceptor_, raw, config, port_, run);
+        ASSERT_EQ(clientPeer->state(), Peer::State::Open);
+        if (muted) clientPeer->setWatchdogMuted(true);  // sends no DWR, so none is pending
+
+        runFor(std::chrono::milliseconds(4300));  // silent peer for 4 intervals
+        const int dwrs = drainDwr(raw, false);
+        EXPECT_EQ(clientPeer->state(), Peer::State::Open);
+        if (muted)
+            EXPECT_EQ(dwrs, 0);
+        else
+            EXPECT_GE(dwrs, 3);  // keepalive goes on
+        clientPeer->close();
+        runFor(std::chrono::milliseconds(100));
+    }
+}
+
+TEST_F(Peer_test, WatchdogUnmuteStartsOver) {
+    auto config = clientConfig();
+    config.watchdogIntervalSec = 1;
+    config.watchdogMaxUnanswered = 2;
+    boost::asio::ip::tcp::socket raw(io_);
+    auto run = [this](std::chrono::milliseconds t) { runFor(t); };
+    auto clientPeer = openAgainstRaw(io_, *acceptor_, raw, config, port_, run);
+    ASSERT_EQ(clientPeer->state(), Peer::State::Open);
+
+    runFor(std::chrono::milliseconds(1300));  // one DWR unanswered
+    EXPECT_EQ(drainDwr(raw, false), 1);
+    clientPeer->setWatchdogMuted(true);
+    clientPeer->setWatchdogMuted(false);      // counter back to 0
+    runFor(std::chrono::milliseconds(2000));  // two more unanswered: 2, not 3
+    EXPECT_EQ(drainDwr(raw, false), 2);
+    EXPECT_EQ(clientPeer->state(), Peer::State::Open);
+    runFor(std::chrono::milliseconds(1000));  // now given up
+    EXPECT_EQ(clientPeer->state(), Peer::State::Closed);
 }
 
 TEST_F(Peer_test, CeaRejectionAndNoCea) {

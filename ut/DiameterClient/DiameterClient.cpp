@@ -856,6 +856,143 @@ TEST(Sctp_test, ParseAddressList) {
     EXPECT_EQ(sctp::stateName(SCTP_UNCONFIRMED), "unconfirmed");
 }
 
+TEST(Sctp_test, ValidateOptions) {
+    SctpOptions o;
+    EXPECT_EQ(sctp::validateOptions(o), "");  // all kernel defaults
+    o.rtoMinMs = 100;
+    o.rtoMaxMs = 1000;
+    o.rtoInitialMs = 200;
+    EXPECT_EQ(sctp::validateOptions(o), "");
+    o.rtoInitialMs = 100;  // bounds included
+    EXPECT_EQ(sctp::validateOptions(o), "");
+    o.rtoInitialMs = 1000;
+    EXPECT_EQ(sctp::validateOptions(o), "");
+
+    SctpOptions bad;
+    bad.rtoMinMs = 2000;
+    bad.rtoMaxMs = 1000;
+    EXPECT_NE(sctp::validateOptions(bad).find("rto min"), std::string::npos);
+    bad = {};
+    bad.rtoMinMs = 500;
+    bad.rtoInitialMs = 100;
+    EXPECT_NE(sctp::validateOptions(bad).find("lower than rto min"), std::string::npos);
+    bad = {};
+    bad.rtoMaxMs = 500;
+    bad.rtoInitialMs = 3000;
+    EXPECT_NE(sctp::validateOptions(bad).find("greater than rto max"), std::string::npos);
+    bad = {};
+    bad.rtoInitialMs = 3000;  // alone: the kernel bounds apply, nothing to compare here
+    EXPECT_EQ(sctp::validateOptions(bad), "");
+}
+
+TEST(Sctp_test, ApplyOptionsRtoAndAssociation) {
+    if (!sctpAvailable()) GTEST_SKIP() << "SCTP not available in this environment";
+    const int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_SCTP);
+    ASSERT_GE(fd, 0);
+    auto rtoinfo = [fd]() {
+        sctp_rtoinfo r{};
+        socklen_t len = sizeof(r);
+        EXPECT_EQ(::getsockopt(fd, SOL_SCTP, SCTP_RTOINFO, &r, &len), 0);
+        return r;
+    };
+    auto associnfo = [fd]() {
+        sctp_assocparams a{};
+        socklen_t len = sizeof(a);
+        EXPECT_EQ(::getsockopt(fd, SOL_SCTP, SCTP_ASSOCINFO, &a, &len), 0);
+        return a;
+    };
+    const auto rto0 = rtoinfo();
+    const auto assoc0 = associnfo();
+
+    // nothing given: nothing changes
+    EXPECT_EQ(sctp::applyOptions(fd, SctpOptions{}), "");
+    EXPECT_EQ(rtoinfo().srto_max, rto0.srto_max);
+
+    // only rto max (and the association retransmissions): the others are kept
+    SctpOptions o;
+    o.rtoMaxMs = 1500;
+    o.assocMaxRetrans = 4;
+    EXPECT_EQ(sctp::applyOptions(fd, o), "");
+    auto rto = rtoinfo();
+    EXPECT_EQ(rto.srto_max, 1500u);
+    EXPECT_EQ(rto.srto_min, rto0.srto_min);
+    EXPECT_EQ(rto.srto_initial, rto0.srto_initial);
+    EXPECT_EQ(associnfo().sasoc_asocmaxrxt, 4);
+    EXPECT_NE(assoc0.sasoc_asocmaxrxt, 0);
+
+    // all the RTO bounds
+    o = {};
+    o.rtoInitialMs = 300;
+    o.rtoMinMs = 200;  // recent kernels refuse lower (SCTP_RTO_HARD_MIN)
+    o.rtoMaxMs = 1000;
+    EXPECT_EQ(sctp::applyOptions(fd, o), "");
+    rto = rtoinfo();
+    EXPECT_EQ(rto.srto_initial, 300u);
+    EXPECT_EQ(rto.srto_min, 200u);
+    EXPECT_EQ(rto.srto_max, 1000u);
+
+    // invalid: rejected before touching the socket
+    o = {};
+    o.rtoMinMs = 5000;
+    o.rtoMaxMs = 1000;
+    EXPECT_NE(sctp::applyOptions(fd, o), "");
+    EXPECT_EQ(rtoinfo().srto_max, 1000u);
+
+    // heartbeat and path retransmissions still apply alongside
+    o = {};
+    o.heartbeatIntervalMs = 250;
+    o.pathMaxRetrans = 2;
+    o.assocMaxRetrans = 3;
+    EXPECT_EQ(sctp::applyOptions(fd, o), "");
+    sctp_paddrparams p{};
+    socklen_t plen = sizeof(p);
+    ASSERT_EQ(::getsockopt(fd, SOL_SCTP, SCTP_PEER_ADDR_PARAMS, &p, &plen), 0);
+    EXPECT_EQ(p.spp_hbinterval, 250u);
+    EXPECT_EQ(p.spp_pathmaxrxt, 2);
+    EXPECT_EQ(associnfo().sasoc_asocmaxrxt, 3);
+    ::close(fd);
+}
+
+// A server that stops answering the watchdog (muted) is given up by the client
+// watchdog and the client reconnects, without waiting for the transport.
+TEST_F(DiameterClient_test, WatchdogReconnectsMuteServer) {
+    DiameterServer server(io_, serverConfig());
+    server.listen("127.0.0.1", 14902);
+
+    auto cConfig = clientConfig();
+    cConfig.watchdogIntervalSec = 1;
+    cConfig.watchdogMaxUnanswered = 2;
+    DiameterClient client(io_, cConfig);
+    client.setReconnectEnabled(true);
+    client.setReconnectBackoff(std::chrono::milliseconds(100), std::chrono::milliseconds(100));
+    std::atomic<int> opens{0}, closes{0};
+    client.setStateCallback([&](Peer::State s) {
+        if (s == Peer::State::Open) opens++;
+        if (s == Peer::State::Closed) closes++;
+    });
+    client.connect("127.0.0.1", 14902);
+    runFor(std::chrono::milliseconds(300));
+    ASSERT_TRUE(client.isReady());
+    ASSERT_EQ(server.peers().size(), 1u);
+    auto before = client.peer();
+
+    // answered watchdog: the connection stays
+    runFor(std::chrono::milliseconds(2500));
+    EXPECT_EQ(client.peer(), before);
+    EXPECT_EQ(closes.load(), 0);
+
+    // the server goes mute: given up after 2 unanswered DWRs, then reconnected
+    server.peers()[0]->setWatchdogMuted(true);
+    runFor(std::chrono::milliseconds(4000));
+    EXPECT_GE(closes.load(), 1);
+    EXPECT_GE(opens.load(), 2);
+    EXPECT_TRUE(client.isReady());
+    EXPECT_NE(client.peer(), before);
+
+    client.close();
+    server.close();
+}
+
 TEST_F(DiameterClient_test, MultihomedAssociation_SCTP) {
     if (!sctpAvailable()) GTEST_SKIP() << "SCTP not available in this environment";
 
