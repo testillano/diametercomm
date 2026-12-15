@@ -216,8 +216,17 @@ void PeerConnection::asyncConnect(const std::string& host, uint16_t port, std::f
                             if (onError) onError(ec2);
                             return;
                         }
-                        // Disable Nagle for TCP
-                        self->socket_.set_option(boost::asio::ip::tcp::no_delay(true));
+                        // Disable Nagle for TCP. Never the throwing overload: a close()
+                        // from another thread may have closed the socket between the
+                        // connect completion and this handler (EBADF).
+                        boost::system::error_code optEc;
+                        self->socket_.set_option(boost::asio::ip::tcp::no_delay(true), optEc);
+                        if (optEc) {
+                            if (onError)
+                                onError(self->closed_ ? boost::system::error_code(boost::asio::error::operation_aborted)
+                                                      : optEc);
+                            return;
+                        }
                         if (self->tls_) {
                             // TLS/TCP: perform client handshake before signalling connected.
                             auto onHandshake = [self, onConnected, onError](const boost::system::error_code& hec) {
